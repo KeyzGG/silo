@@ -1,0 +1,381 @@
+//! Keyboard-driven collection editing. Only the active field needs an edit buffer.
+
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui_textarea::{CursorMove, Scrolling, TextArea, WrapMode};
+
+use crate::collection::Collection;
+use crate::request::Request;
+use crate::response_view::ResponseView;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Field {
+    Name,
+    Url,
+    Headers,
+    Body,
+}
+
+impl Field {
+    fn next(self) -> Self {
+        match self {
+            Self::Name => Self::Url,
+            Self::Url => Self::Headers,
+            Self::Headers => Self::Body,
+            Self::Body => Self::Name,
+        }
+    }
+
+    fn previous(self) -> Self {
+        match self {
+            Self::Name => Self::Body,
+            Self::Url => Self::Name,
+            Self::Headers => Self::Url,
+            Self::Body => Self::Headers,
+        }
+    }
+
+    fn value(self, request: &mut Request) -> &mut String {
+        match self {
+            Self::Name => &mut request.name,
+            Self::Url => &mut request.url,
+            Self::Headers => &mut request.headers,
+            Self::Body => &mut request.body,
+        }
+    }
+
+    fn single_line(self) -> bool {
+        matches!(self, Self::Name | Self::Url)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum Mode {
+    Browse,
+    Edit,
+    ConfirmDelete,
+    ConfirmQuit,
+    Sending,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Continue,
+    Send,
+    Quit,
+}
+
+pub(crate) struct App {
+    pub(crate) collection: Collection,
+    pub(crate) selected: usize,
+    pub(crate) field: Field,
+    pub(crate) mode: Mode,
+    pub(crate) editor: TextArea<'static>,
+    pub(crate) response: Option<ResponseView>,
+    pub(crate) dirty: bool,
+    pub(crate) message: String,
+}
+
+impl App {
+    pub(crate) fn new(collection: Collection) -> Self {
+        Self {
+            collection,
+            selected: 0,
+            field: Field::Url,
+            mode: Mode::Browse,
+            editor: TextArea::default(),
+            response: None,
+            dirty: false,
+            message: String::new(),
+        }
+    }
+
+    pub(crate) fn current(&self) -> &Request {
+        &self.collection.requests[self.selected]
+    }
+
+    fn select(&mut self, index: usize) {
+        self.selected = index;
+        self.response = None;
+        self.field = Field::Url;
+    }
+
+    fn edit(&mut self) {
+        let value = self
+            .field
+            .value(&mut self.collection.requests[self.selected]);
+        self.editor = TextArea::from(value.split('\n'));
+        if !self.field.single_line() {
+            self.editor.set_wrap_mode(WrapMode::Glyph);
+        }
+        self.editor.move_cursor(CursorMove::Bottom);
+        self.editor.move_cursor(CursorMove::End);
+        self.mode = Mode::Edit;
+    }
+
+    fn apply(&mut self) {
+        if self.mode == Mode::Edit {
+            let value = self
+                .field
+                .value(&mut self.collection.requests[self.selected]);
+            let edited = self.editor.lines().join("\n");
+            if *value != edited {
+                *value = edited;
+                self.dirty = true;
+                self.response = None;
+            }
+            self.mode = Mode::Browse;
+        }
+    }
+
+    fn confirm(&mut self, key: KeyCode) -> Action {
+        if key == KeyCode::Char('y') {
+            if self.mode == Mode::ConfirmQuit {
+                return Action::Quit;
+            }
+            let requests = &mut self.collection.requests;
+            requests.remove(self.selected);
+            if requests.is_empty() {
+                requests.push(Request::default());
+            }
+            let index = self.selected.min(requests.len() - 1);
+            self.select(index);
+            self.dirty = true;
+        }
+        self.mode = Mode::Browse;
+        Action::Continue
+    }
+
+    pub(crate) fn handle(&mut self, event: Event) -> Action {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+            Event::Paste(text) if self.mode == Mode::Edit => {
+                if self.field.single_line() && text.contains(['\r', '\n']) {
+                    self.message = "Paste a single line here".into();
+                } else {
+                    self.editor.insert_str(text);
+                }
+                Action::Continue
+            }
+            _ => Action::Continue,
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Action {
+        use KeyCode::*;
+
+        self.message.clear();
+        if matches!(self.mode, Mode::ConfirmDelete | Mode::ConfirmQuit) {
+            return self.confirm(key.code);
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                Char('c') => {
+                    self.apply();
+                    return self.quit();
+                }
+                Char('s') => {
+                    self.apply();
+                    self.save();
+                    return Action::Continue;
+                }
+                Char('r') => {
+                    self.apply();
+                    return Action::Send;
+                }
+                _ => {}
+            }
+        }
+        match key.code {
+            Tab | BackTab => {
+                self.apply();
+                self.field = if key.code == Tab {
+                    self.field.next()
+                } else {
+                    self.field.previous()
+                };
+            }
+            Esc if self.mode == Mode::Edit => self.apply(),
+            Enter if self.mode == Mode::Edit && self.field.single_line() => self.apply(),
+            _ if self.mode == Mode::Edit => {
+                // Built-in editor shortcuts can insert line breaks even without Enter.
+                if !self.field.single_line()
+                    || key.modifiers.is_empty()
+                    || key.modifiers == KeyModifiers::SHIFT
+                {
+                    self.editor.input(key);
+                }
+            }
+            _ if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {}
+            _ => return self.browse(key.code),
+        }
+        Action::Continue
+    }
+
+    fn browse(&mut self, code: KeyCode) -> Action {
+        use KeyCode::*;
+
+        match code {
+            Char('i') => self.edit(),
+            Char('m') => {
+                let request = &mut self.collection.requests[self.selected];
+                request.method = request.method.next();
+                self.dirty = true;
+                self.response = None;
+            }
+            Char('n') => {
+                self.collection.requests.push(Request::default());
+                self.select(self.collection.requests.len() - 1);
+                self.dirty = true;
+                self.field = Field::Name;
+                self.edit();
+            }
+            Char('d') => self.mode = Mode::ConfirmDelete,
+            Char('s') => self.save(),
+            Char('q') => return self.quit(),
+            Enter => return Action::Send,
+            Up if self.selected > 0 => self.select(self.selected - 1),
+            Down if self.selected + 1 < self.collection.requests.len() => {
+                self.select(self.selected + 1)
+            }
+            Char('h') => {
+                if let Some(response) = &mut self.response {
+                    response.toggle_headers();
+                }
+            }
+            PageDown | PageUp | Char('j' | 'k') => {
+                if let Some(response) = &mut self.response {
+                    response.text.scroll(match code {
+                        PageDown => Scrolling::PageDown,
+                        PageUp => Scrolling::PageUp,
+                        Char('j') => (1, 0).into(),
+                        _ => (-1, 0).into(),
+                    });
+                }
+            }
+            _ => {}
+        }
+        Action::Continue
+    }
+
+    fn save(&mut self) {
+        match self.collection.save() {
+            Ok(()) => {
+                self.dirty = false;
+                self.message = "Saved collection locally".into();
+            }
+            Err(error) => self.message = format!("Save failed: {error}"),
+        }
+    }
+
+    fn quit(&mut self) -> Action {
+        if self.dirty {
+            self.mode = Mode::ConfirmQuit;
+            Action::Continue
+        } else {
+            Action::Quit
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::request::Method;
+    use crate::ui;
+
+    fn press(app: &mut App, code: KeyCode) -> Action {
+        app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+    }
+
+    #[test]
+    fn editing_and_sending_are_separate_from_saving() -> io::Result<()> {
+        use KeyCode::*;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("requests.json");
+        let mut app = App::new(Collection::open(path.clone())?);
+        press(&mut app, Char('m'));
+        press(&mut app, Char('i'));
+        app.handle(Event::Paste("http://localhost/search?q=test".into()));
+        press(&mut app, Tab);
+        press(&mut app, Char('i'));
+        app.handle(Event::Paste("Content-Type: text/plain".into()));
+        press(&mut app, Tab);
+        press(&mut app, Char('i'));
+        press(&mut app, Char('q'));
+        assert_eq!(press(&mut app, Enter), Action::Continue);
+        press(&mut app, Char('s'));
+        press(&mut app, Esc);
+        assert_eq!(press(&mut app, Enter), Action::Send);
+        assert_eq!(app.current().method, Method::Post);
+        assert_eq!(app.current().body, "q\ns");
+        assert_eq!(app.current().headers, "Content-Type: text/plain");
+        assert_eq!(app.current().url, "http://localhost/search?q=test");
+        assert!(!path.exists());
+        assert_eq!(press(&mut app, Char('q')), Action::Continue);
+        press(&mut app, Esc);
+        press(&mut app, Char('s'));
+        assert_eq!(press(&mut app, Char('q')), Action::Quit);
+        assert_eq!(Collection::open(path)?.requests, app.collection.requests);
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_requires_confirmation_and_leaves_an_editable_draft() -> io::Result<()> {
+        use KeyCode::*;
+
+        let directory = tempfile::tempdir()?;
+        let mut app = App::new(Collection::open(directory.path().join("requests.json"))?);
+        press(&mut app, Char('n'));
+        app.handle(Event::Paste("second".into()));
+        press(&mut app, Esc);
+        press(&mut app, Up);
+        press(&mut app, Char('d'));
+        press(&mut app, Esc);
+        assert_eq!(app.collection.requests.len(), 2);
+        press(&mut app, Char('d'));
+        press(&mut app, Char('y'));
+        assert_eq!(app.current().name, "second");
+        press(&mut app, Char('d'));
+        press(&mut app, Char('y'));
+        assert_eq!(app.current(), &Request::default());
+        Ok(())
+    }
+
+    #[test]
+    fn renders_the_request_at_minimum_size() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let app = App::new(Collection::open(directory.path().join("requests.json"))?);
+        let mut terminal =
+            Terminal::new(TestBackend::new(68, 20)).expect("infallible test backend");
+        terminal
+            .draw(|frame| ui::draw(frame, &app))
+            .expect("infallible test backend");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        for label in [
+            "Requests",
+            "Name",
+            "GET",
+            "Headers",
+            "Body",
+            "Response",
+            "Enter send",
+        ] {
+            assert!(screen.contains(label), "missing {label} on {screen}");
+        }
+        Ok(())
+    }
+}
