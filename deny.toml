@@ -1,0 +1,7 @@
+# Check the complete locked dependency graph against RustSec.
+[advisories]
+ignore = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

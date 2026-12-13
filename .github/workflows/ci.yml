@@ -1,0 +1,104 @@
+name: Rust CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          rust-version: stable
+          arguments: --locked
+          command: check advisories sources
+
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools-preview
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+      - name: Measure test coverage
+        run: |
+          cargo +stable llvm-cov --locked --summary-only | tee coverage.txt
+          echo '### Rust test coverage' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat coverage.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+
+  check:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-26-intel
+          - target: aarch64-apple-darwin
+            runner: macos-26
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            extension: .exe
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+            extension: .exe
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable-${{ matrix.target }} --profile minimal --component rustfmt,clippy
+          rustup default stable-${{ matrix.target }}
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Exercise Linux Secret Service in an isolated session
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gnome-keyring
+          dbus-run-session -- bash -ec '
+            export XDG_RUNTIME_DIR="$(mktemp -d)"
+            printf "ci-only" | gnome-keyring-daemon --unlock --components=secrets
+            cargo test --locked native_round_trip -- --ignored
+          '
+      - name: Exercise native credential store
+        if: runner.os != 'Linux'
+        run: cargo test --locked native_round_trip -- --ignored
+      - name: Build release
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Exercise the release TUI in a pseudo-terminal
+        if: runner.os == 'Linux'
+        run: python3 tests/terminal_smoke.py target/${{ matrix.target }}/release/silo
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: silo-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/silo${{ matrix.extension }}
+          if-no-files-found: error
