@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::{App, Field, Mode};
+use crate::credentials;
 
 const ACCENT: Color = Color::LightCyan;
 
@@ -93,8 +94,23 @@ fn field(frame: &mut Frame, area: Rect, app: &App, field: Field, label: &str, va
         .border_style(color);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if active && app.mode == Mode::Edit {
+    if active && app.mode == Mode::Credential {
+        frame.render_widget(Paragraph::new(app.masked_input()).fg(ACCENT), inner);
+    } else if active && app.mode == Mode::Edit {
         frame.render_widget(&app.editor, inner);
+    } else if field == Field::Headers && !value.is_empty() {
+        let lines: Vec<_> = value
+            .lines()
+            .map(|line| match line.split_once(':') {
+                Some((name, value))
+                    if credentials::sensitive(name) || value.trim().starts_with("{{silo:") =>
+                {
+                    Line::from(format!("{name}: ••••••••"))
+                }
+                _ => Line::from(line),
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     } else if value.is_empty() {
         let hint = match field {
             Field::Name => "Untitled",
@@ -141,8 +157,12 @@ fn show_response(frame: &mut Frame, area: Rect, app: &App) {
 fn footer(frame: &mut Frame, status: Rect, help: Rect, app: &App) {
     let (message, keys) = match app.mode {
         Mode::Browse => (
-            " ↑↓ requests   n new   d delete   h response headers   j/k scroll",
+            " ↑↓ select   n new   d delete   a secret   h headers   j/k scroll",
             " Tab field   i edit   m method   Enter send   s save   q quit",
+        ),
+        Mode::Credential => (
+            " SECRET HEADER   Type Name: value including any Bearer prefix",
+            " Enter store in OS keyring   Esc cancel",
         ),
         Mode::Edit => (
             " EDIT",

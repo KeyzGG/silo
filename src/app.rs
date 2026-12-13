@@ -4,8 +4,10 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 use ratatui_textarea::{CursorMove, Scrolling, TextArea, WrapMode};
 
 use crate::collection::Collection;
+use crate::credentials::{self, Native};
 use crate::request::Request;
 use crate::response_view::ResponseView;
+use secrecy::zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Field {
@@ -52,6 +54,7 @@ impl Field {
 pub(crate) enum Mode {
     Browse,
     Edit,
+    Credential,
     ConfirmDelete,
     ConfirmQuit,
     Sending,
@@ -69,6 +72,7 @@ pub(crate) struct App {
     pub(crate) selected: usize,
     pub(crate) field: Field,
     pub(crate) mode: Mode,
+    credential: Zeroizing<String>,
     pub(crate) editor: TextArea<'static>,
     pub(crate) response: Option<ResponseView>,
     pub(crate) dirty: bool,
@@ -82,6 +86,7 @@ impl App {
             selected: 0,
             field: Field::Url,
             mode: Mode::Browse,
+            credential: Zeroizing::default(),
             editor: TextArea::default(),
             response: None,
             dirty: false,
@@ -123,6 +128,7 @@ impl App {
                 self.dirty = true;
                 self.response = None;
             }
+            self.editor = TextArea::default();
             self.mode = Mode::Browse;
         }
     }
@@ -148,6 +154,15 @@ impl App {
     pub(crate) fn handle(&mut self, event: Event) -> Action {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+            Event::Paste(text) if self.mode == Mode::Credential => {
+                let text = Zeroizing::new(text);
+                if text.chars().any(char::is_control) {
+                    self.message = "Paste one line only".into();
+                } else {
+                    self.credential.push_str(&text);
+                }
+                Action::Continue
+            }
             Event::Paste(text) if self.mode == Mode::Edit => {
                 if self.field.single_line() && text.contains(['\r', '\n']) {
                     self.message = "Paste a single line here".into();
@@ -160,10 +175,47 @@ impl App {
         }
     }
 
+    pub(crate) fn masked_input(&self) -> String {
+        "•".repeat(self.credential.chars().count().min(48))
+    }
+
+    fn credential_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Enter => {
+                let request = &mut self.collection.requests[self.selected];
+                if let Err(error) = credentials::insert(&Native, request, &self.credential) {
+                    self.message = error.to_string();
+                    return;
+                }
+                self.message = "Stored in OS keyring. Press s to save the reference".into();
+                self.dirty = true;
+                self.response = None;
+            }
+            KeyCode::Backspace => {
+                self.credential.pop();
+                return;
+            }
+            KeyCode::Char(c)
+                if !c.is_control() && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.credential.push(c);
+                return;
+            }
+            _ => return,
+        }
+        self.credential = Zeroizing::default();
+        self.mode = Mode::Browse;
+    }
+
     fn key(&mut self, key: KeyEvent) -> Action {
         use KeyCode::*;
 
         self.message.clear();
+        if self.mode == Mode::Credential {
+            self.credential_key(key);
+            return Action::Continue;
+        }
         if matches!(self.mode, Mode::ConfirmDelete | Mode::ConfirmQuit) {
             return self.confirm(key.code);
         }
@@ -217,6 +269,10 @@ impl App {
         use KeyCode::*;
 
         match code {
+            Char('a') => {
+                self.field = Field::Headers;
+                self.mode = Mode::Credential;
+            }
             Char('i') => self.edit(),
             Char('m') => {
                 let request = &mut self.collection.requests[self.selected];
@@ -376,6 +432,23 @@ mod tests {
         ] {
             assert!(screen.contains(label), "missing {label} on {screen}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn credential_input_is_masked_and_cancellation_clears_it() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut app = App::new(Collection::open(directory.path().join("requests.json"))?);
+        press(&mut app, KeyCode::Char('a'));
+        app.handle(Event::Paste("Authorization: Bearer sensitive-data".into()));
+        assert!(!app.masked_input().is_empty());
+        assert!(app.masked_input().chars().all(|c| c == '•'));
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::Continue);
+        assert!(!app.message.contains("sensitive-data"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.masked_input().is_empty());
+        assert!(app.current().headers.is_empty());
+        assert!(!app.dirty);
         Ok(())
     }
 }

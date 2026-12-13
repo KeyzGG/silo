@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+getrandom = "0.4"
+keyring-core = "1.1"
+secrecy = "0.10"
+thiserror = "2"
 ratatui = { version = "0.30.1", default-features = false, features = ["crossterm", "layout-cache"] }
 ratatui-textarea = "0.9.5"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls"] }
@@ -22,3 +26,12 @@ strip = true
 unwrap_used = "deny"
 dbg_macro = "deny"
 todo = "deny"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service-keyring-store = { version = "1.1", features = ["crypto-rust", "vendored"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = { version = "1.1", default-features = false }

@@ -2,10 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use reqwest::header::{CONTENT_LENGTH, HeaderName, HeaderValue, TRANSFER_ENCODING};
+use reqwest::header::{CONTENT_LENGTH, HOST, HeaderName, TRANSFER_ENCODING};
 use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
 
+use crate::credentials::{self, Native, Secrets};
 use crate::request::Request;
 
 const BODY_LIMIT: usize = 256 * 1024;
@@ -29,11 +30,17 @@ pub(crate) fn client() -> Result<Client, reqwest::Error> {
 
 /// Validate before dispatch so malformed headers never result in a partial request.
 pub(crate) fn prepare(client: &Client, request: &Request) -> Result<RequestBuilder, String> {
+    prepare_with(client, request, &Native)
+}
+
+fn prepare_with(
+    client: &Client,
+    request: &Request,
+    store: &impl Secrets,
+) -> Result<RequestBuilder, String> {
     let url = Url::parse(request.url.trim()).map_err(|error| format!("Invalid URL: {error}"))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("Use an http:// or https:// URL".into());
-    }
-    let mut builder = client.request(request.method.into(), url);
+    credentials::check_url(&url).map_err(|error| error.to_string())?;
+    let mut builder = client.request(request.method.into(), url.clone());
     for (index, line) in request.headers.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -41,10 +48,11 @@ pub(crate) fn prepare(client: &Client, request: &Request) -> Result<RequestBuild
         let invalid = || format!("Expected a valid Name: value on header line {}", index + 1);
         let (name, value) = line.split_once(':').ok_or_else(invalid)?;
         let name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| invalid())?;
-        if name == CONTENT_LENGTH || name == TRANSFER_ENCODING {
+        if name == HOST || name == CONTENT_LENGTH || name == TRANSFER_ENCODING {
             return Err(format!("Silo sets {name} automatically"));
         }
-        let value = HeaderValue::from_str(value.trim()).map_err(|_| invalid())?;
+        let value = credentials::resolve(store, &url, &name, value.trim())
+            .map_err(|error| format!("Header {}: {error}", index + 1))?;
         builder = builder.header(name, value);
     }
     if !request.body.is_empty() {
@@ -155,6 +163,40 @@ mod tests {
         assert!(response.headers.contains("x-reason: invalid"));
         assert!(response.truncated);
         assert_eq!(response.body.len(), BODY_LIMIT);
+        Ok(())
+    }
+
+    #[test]
+    fn secrets_are_scoped_to_the_origin_and_header() -> Result<(), Box<dyn Error>> {
+        use crate::credentials::tests::Memory;
+
+        let client = client()?;
+        let store = Memory::default();
+        let mut request = Request {
+            url: "https://example.org:443/".into(),
+            ..Request::default()
+        };
+        credentials::insert(&store, &mut request, "X-Custom: private-token")?;
+        assert!(!request.headers.contains("private-token"));
+        request.url = "https://example.org/other".into();
+        let outgoing = prepare_with(&client, &request, &store)?.build()?;
+        assert_eq!(outgoing.headers()["x-custom"], "private-token");
+        assert!(outgoing.headers()["x-custom"].is_sensitive());
+        assert!(!format!("{outgoing:?}").contains("private-token"));
+
+        for url in [
+            "https://example.net",
+            "http://example.org",
+            "https://example.org:8443",
+        ] {
+            request.url = url.into();
+            assert!(prepare_with(&client, &request, &store).is_err(), "{url}");
+        }
+        request.url = "https://example.org/".into();
+        request.headers = request.headers.replace("x-custom", "other");
+        assert!(prepare_with(&client, &request, &store).is_err());
+        request.headers = "X-Custom: {{silo:bad}}".into();
+        assert!(prepare_with(&client, &request, &store).is_err());
         Ok(())
     }
 }

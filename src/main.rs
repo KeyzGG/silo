@@ -2,6 +2,7 @@
 
 mod app;
 mod collection;
+mod credentials;
 mod http;
 mod request;
 mod response_view;
