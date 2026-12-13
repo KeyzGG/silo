@@ -1,15 +1,17 @@
-//! Keyboard-driven collection editing. Only the active field needs an edit buffer.
+//! Collection editing shared by the keyboard and mouse. Only the active field needs an edit buffer.
 
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Position, Rect};
 use ratatui_textarea::{CursorMove, Scrolling, TextArea, WrapMode};
+
+use secrecy::zeroize::Zeroizing;
 
 use crate::collection::Collection;
 use crate::credentials::{self, Native};
 use crate::request::Request;
 use crate::response_view::ResponseView;
-use secrecy::zeroize::Zeroizing;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Field {
     Name,
     Url,
@@ -65,6 +67,25 @@ pub(crate) enum Action {
     Continue,
     Send,
     Quit,
+}
+
+/// Commands available to both keyboard shortcuts and rendered controls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Command {
+    New,
+    Save,
+    Secret,
+    Method,
+    Send,
+    ToggleResponse,
+    Select(usize),
+    Edit {
+        field: Field,
+        area: Rect,
+        point: Position,
+    },
+    ScrollResponse(i16),
+    ScrollEditor(i16),
 }
 
 pub(crate) struct App {
@@ -225,15 +246,8 @@ impl App {
                     self.apply();
                     return self.quit();
                 }
-                Char('s') => {
-                    self.apply();
-                    self.save();
-                    return Action::Continue;
-                }
-                Char('r') => {
-                    self.apply();
-                    return Action::Send;
-                }
+                Char('s') => return self.command(Command::Save),
+                Char('r') => return self.command(Command::Send),
                 _ => {}
             }
         }
@@ -269,48 +283,115 @@ impl App {
         use KeyCode::*;
 
         match code {
-            Char('a') => {
+            Char('a') => self.command(Command::Secret),
+            Char('m') => self.command(Command::Method),
+            Char('n') => self.command(Command::New),
+            Char('s') => self.command(Command::Save),
+            Char('h') => self.command(Command::ToggleResponse),
+            Char('j') => self.command(Command::ScrollResponse(1)),
+            Char('k') => self.command(Command::ScrollResponse(-1)),
+            Enter => self.command(Command::Send),
+            Up if self.selected > 0 => self.command(Command::Select(self.selected - 1)),
+            Down => self.command(Command::Select(self.selected + 1)),
+            Char('i') => {
+                self.edit();
+                Action::Continue
+            }
+            Char('d') => {
+                self.mode = Mode::ConfirmDelete;
+                Action::Continue
+            }
+            Char('q') => self.quit(),
+            PageDown | PageUp => {
+                if let Some(response) = &mut self.response {
+                    response.text.scroll(if code == PageDown {
+                        Scrolling::PageDown
+                    } else {
+                        Scrolling::PageUp
+                    });
+                }
+                Action::Continue
+            }
+            _ => Action::Continue,
+        }
+    }
+
+    fn edit_at(&mut self, field: Field, area: Rect, point: Position) {
+        if self.mode != Mode::Edit || self.field != field {
+            use ratatui::buffer::Buffer;
+            use ratatui::widgets::Widget;
+
+            self.apply();
+            self.field = field;
+            self.edit();
+            // The editor calculates soft wraps at render time. Lay it out once
+            // from the top so the very first click can target a wrapped line.
+            self.editor.move_cursor(CursorMove::Top);
+            self.editor.move_cursor(CursorMove::Head);
+            (&self.editor).render(area, &mut Buffer::empty(area));
+        }
+        let (row, col) = self.editor.scroll_offset();
+        let cursor = self.editor.screen_to_data(
+            usize::from(row) + usize::from(point.y - area.y),
+            usize::from(col) + usize::from(point.x - area.x),
+        );
+        if let (Ok(row), Ok(col)) = (cursor.0.try_into(), cursor.1.try_into()) {
+            self.editor.move_cursor(CursorMove::Jump(row, col));
+        }
+    }
+
+    pub(crate) fn command(&mut self, command: Command) -> Action {
+        if !matches!(self.mode, Mode::Browse | Mode::Edit) {
+            return Action::Continue;
+        }
+        self.message.clear();
+        if !matches!(
+            command,
+            Command::Edit { .. } | Command::ScrollResponse(_) | Command::ScrollEditor(_)
+        ) {
+            self.apply();
+        }
+        match command {
+            Command::Edit { field, area, point } => {
+                self.edit_at(field, area, point);
+            }
+            Command::ScrollEditor(rows) => {
+                self.editor.scroll((rows, 0));
+            }
+            Command::ScrollResponse(rows) => {
+                if let Some(response) = &mut self.response {
+                    response.text.scroll((rows, 0));
+                }
+            }
+            Command::Secret => {
                 self.field = Field::Headers;
                 self.mode = Mode::Credential;
             }
-            Char('i') => self.edit(),
-            Char('m') => {
+            Command::Method => {
                 let request = &mut self.collection.requests[self.selected];
                 request.method = request.method.next();
                 self.dirty = true;
                 self.response = None;
             }
-            Char('n') => {
+            Command::New => {
                 self.collection.requests.push(Request::default());
                 self.select(self.collection.requests.len() - 1);
                 self.dirty = true;
                 self.field = Field::Name;
                 self.edit();
             }
-            Char('d') => self.mode = Mode::ConfirmDelete,
-            Char('s') => self.save(),
-            Char('q') => return self.quit(),
-            Enter => return Action::Send,
-            Up if self.selected > 0 => self.select(self.selected - 1),
-            Down if self.selected + 1 < self.collection.requests.len() => {
-                self.select(self.selected + 1)
+            Command::Save => self.save(),
+            Command::Send => return Action::Send,
+            Command::Select(index) => {
+                if index < self.collection.requests.len() && index != self.selected {
+                    self.select(index);
+                }
             }
-            Char('h') => {
+            Command::ToggleResponse => {
                 if let Some(response) = &mut self.response {
                     response.toggle_headers();
                 }
             }
-            PageDown | PageUp | Char('j' | 'k') => {
-                if let Some(response) = &mut self.response {
-                    response.text.scroll(match code {
-                        PageDown => Scrolling::PageDown,
-                        PageUp => Scrolling::PageUp,
-                        Char('j') => (1, 0).into(),
-                        _ => (-1, 0).into(),
-                    });
-                }
-            }
-            _ => {}
         }
         Action::Continue
     }
@@ -344,7 +425,7 @@ mod tests {
 
     use super::*;
     use crate::request::Method;
-    use crate::ui;
+    use crate::view::View;
 
     fn press(app: &mut App, code: KeyCode) -> Action {
         app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
@@ -412,7 +493,7 @@ mod tests {
         let mut terminal =
             Terminal::new(TestBackend::new(68, 20)).expect("infallible test backend");
         terminal
-            .draw(|frame| ui::draw(frame, &app))
+            .draw(|frame| View::default().draw(frame, &app))
             .expect("infallible test backend");
         let screen: String = terminal
             .backend()

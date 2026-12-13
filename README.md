@@ -43,6 +43,18 @@ For a JSON request, cycle to POST with **m**, set the header
 parameters directly in the URL. Silo accepts GET, POST, PUT, PATCH, DELETE,
 HEAD and OPTIONS.
 
+## Mouse controls
+
+In a terminal with mouse reporting, click a request to select it or click a
+field to edit at the pointer. Click the HTTP method above the URL to cycle
+methods. Use **New**, **Secret**, **Save** and **Send** in the top bar.
+**Cancel** appears while waiting for a response.
+
+Scroll over the sidebar to switch requests, or over the response or active
+editor to scroll its contents. Click the response title to switch between
+body and headers. **F2** toggles mouse capture so you can select and copy text
+using your terminal. Credential entry and confirmation prompts use the keyboard.
+
 ## Keys
 
 | In browse mode | Action |
@@ -116,7 +128,7 @@ and the [Rust Style Guide](https://doc.rust-lang.org/style-guide/). In review,
 check module boundaries, borrowing, recoverable errors and tests for changed
 behavior. Platform-specific Google rules apply only to their named codebases.
 
-Run the same checks as CI with stable Rust, rustfmt and Clippy installed.
+Run the core checks with stable Rust, rustfmt and Clippy installed.
 
 ```sh
 cargo fmt --all -- --check
@@ -126,8 +138,19 @@ cargo build --locked --release
 ```
 
 Standard tests use temporary directories, an in-memory credential store and
-a loopback HTTP server. CI also runs `cargo test --locked native_round_trip -- --ignored` on each native runner. That opt-in test creates, reads and deletes
-a disposable entry in the OS credential store.
+a loopback HTTP server. CI also runs the opt-in native test on each platform
+with `cargo test --locked native_round_trip -- --ignored`. It creates, reads
+and deletes a disposable entry in the OS credential store.
+
+Linux CI tests real mouse reports, saving and terminal cleanup against the
+release executable. To reproduce with Python 3.11 or newer, run
+`python3 tests/terminal_smoke.py target/release/silo`. It reports first-frame
+time and executable size to help compare builds on the same machine.
+
+CI checks locked dependencies against RustSec and rejects unknown package
+sources with `cargo deny --locked check advisories sources`. For a coverage
+summary, install cargo-llvm-cov and run `cargo llvm-cov --locked --summary-only`.
+Dependabot checks for Cargo and GitHub Actions updates weekly.
 
 ## License
 

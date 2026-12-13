@@ -7,13 +7,11 @@ mod http;
 mod request;
 mod response_view;
 mod terminal;
-mod ui;
+mod view;
 
 use std::error::Error;
 use std::io;
 
-use ratatui::crossterm::event::DisableBracketedPaste;
-use ratatui::crossterm::execute;
 use tokio::runtime::Builder;
 
 use crate::app::App;
@@ -30,9 +28,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .build()?;
     let mut terminal = ratatui::try_init()?;
     let result = terminal::run(&mut terminal, &mut app, &client, &runtime);
-    let paste = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::try_restore()?;
-    paste?;
     result?;
     Ok(())
 }
